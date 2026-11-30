@@ -2,8 +2,12 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 
-// MAC address del casco (receptor)
+// MAC address del Casco (Receptor)
 uint8_t receiverMac[] = {0x10, 0x00, 0x3B, 0xAF, 0xA9, 0xB0};
+
+// Firma privada EL4X y canal Wi-Fi compartido
+const uint16_t SYSTEM_ID = 0xE14A;
+const uint8_t WIFI_CHANNEL = 6;
 
 // --- PINES DEL CONTROL REMOTO ---
 const int btnRight = 0;
@@ -19,7 +23,7 @@ const int ledCancel = 7;
 const int ledRight = 10;
 const int ledLeft = 20;
 
-// Variables de estado
+// Variables de botones y modos
 bool prevLeft = HIGH, prevRight = HIGH;
 bool prevCancel = HIGH, prevLamp = HIGH, prevHazard = HIGH;
 bool isDayMode = false;          
@@ -27,12 +31,21 @@ bool localLampState = false;
 unsigned long lampPressTime = 0; 
 bool lampLongPressed = false;    
 
-enum DirectionState { STATE_OFF, STATE_LEFT, STATE_RIGHT, STATE_HAZARD };
+enum DirectionState : uint8_t { STATE_OFF = 0, STATE_LEFT = 1, STATE_RIGHT = 2, STATE_HAZARD = 3 };
 DirectionState currentState = STATE_OFF;
+
+// --- VARIABLES DE REINTENTOS Y CONFIRMACIÓN DE ESTADO ---
+uint8_t cmdId = 1;
+volatile bool awaitingConfirm = false;
+volatile bool pendingCancelSOS = false;
+uint8_t retryCount = 0;
+const uint8_t maxRetries = 15;          // Hasta 15 intentos por comando
+const unsigned long retryInterval = 60; // Reintenta cada 60 ms hasta que el casco confirme
+unsigned long lastRetryMillis = 0;
+unsigned long prevHeartbeatMillis = 0;
 
 unsigned long previousTime = 0;
 unsigned long prevFastBlink = 0;
-unsigned long prevSendMillis = 0;
 unsigned long prevSerialMillis = 0; 
 const int blinkInterval = 400; 
 bool flashState = false;
@@ -40,23 +53,27 @@ bool fastFlashState = false;
 bool comboSosSent = false; 
 
 // --- VARIABLES SOS (Recibidas del Casco) ---
-bool isHelmetSOS = false;
+volatile bool isHelmetSOS = false;
 const int sosPattern[] = {150, 150, 150, 150, 150, 450, 450, 150, 450, 150, 450, 450, 150, 150, 150, 150, 150, 1400};
 const int sosPatternLength = 18;
 int sosIndex = 0;
 unsigned long previousSosTime = 0;
 
-// Estructuras de datos ESP-NOW
+// Estructuras de datos ESP-NOW (Estado absoluto)
 typedef struct control_message {
-  bool clickLeft;
-  bool clickRight;
-  bool clickCancel;
-  bool clickLamp;
-  bool clickHazard;
+  uint16_t magicID;
+  uint8_t targetState;
+  bool targetLamp;
+  bool cancelSOS;
+  uint8_t cmdId;
   uint8_t batteryPercent; 
 } control_message;
 
 typedef struct helmet_message {
+  uint16_t magicID;
+  uint8_t confirmedState;
+  bool confirmedLamp;
+  uint8_t confirmedCmdId;
   bool isSOS;
 } helmet_message;
 
@@ -64,26 +81,45 @@ control_message dataToSend;
 helmet_message incomingHelmetData;
 esp_now_peer_info_t receiverInfo;
 
-// Callbacks ESP-NOW
-void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
-  Serial.print("Envio ESP-NOW: ");
-  Serial.println(status == ESP_NOW_SEND_SUCCESS ? "EXITO (ACK recibido del casco)" : "FALLO (Sin respuesta)");
+void triggerStateSync(uint8_t retriesAllowed = maxRetries) {
+  cmdId++;
+  if (cmdId == 0) cmdId = 1;
+  awaitingConfirm = true;
+  retryCount = maxRetries - retriesAllowed;
+  lastRetryMillis = 0; // Fuerza envío inmediato en este ciclo
 }
 
+// Callback de recepción desde el Casco (Confirmación de estado y SOS)
 void onDataRecv(const esp_now_recv_info_t * info, const uint8_t *incomingData, int len) {
   if (len == sizeof(helmet_message)) {
     memcpy(&incomingHelmetData, incomingData, sizeof(incomingHelmetData));
-    isHelmetSOS = incomingHelmetData.isSOS;
-    if (isHelmetSOS) {
-      sosIndex = 0; // Reiniciar el patrón SOS
+    if (incomingHelmetData.magicID != SYSTEM_ID) return;
+
+    // Si el casco confirma el comando y estado actual, detener reintentos
+    if (incomingHelmetData.confirmedCmdId == cmdId &&
+        incomingHelmetData.confirmedState == (uint8_t)currentState &&
+        incomingHelmetData.confirmedLamp == localLampState) {
+      awaitingConfirm = false;
+    }
+
+    if (!incomingHelmetData.isSOS) {
+      pendingCancelSOS = false;
+    }
+
+    if (incomingHelmetData.isSOS && !isHelmetSOS && !pendingCancelSOS) {
+      sosIndex = 0;
       previousSosTime = millis();
+    }
+
+    if (!pendingCancelSOS) {
+      isHelmetSOS = incomingHelmetData.isSOS;
     }
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(300);
   
   pinMode(btnLeft, INPUT_PULLUP);
   pinMode(btnRight, INPUT_PULLUP);
@@ -105,25 +141,22 @@ void setup() {
 
   analogReadResolution(12);
 
-  // --- CONFIGURACIÓN WI-FI Y ESP-NOW (CANAL 1 + SIN SLEEP) ---
   WiFi.mode(WIFI_MODE_STA);
   WiFi.setSleep(false);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
-  Serial.print("MAC de este Control: ");
-  Serial.println(WiFi.macAddress());
-
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error iniciando ESP-NOW");
-  } else {
-    esp_now_register_send_cb((esp_now_send_cb_t)onDataSent);
+  if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onDataRecv);
 
+    memset(&receiverInfo, 0, sizeof(receiverInfo));
     memcpy(receiverInfo.peer_addr, receiverMac, 6);
-    receiverInfo.channel = 1;  
+    receiverInfo.channel = WIFI_CHANNEL;  
     receiverInfo.encrypt = false;
     esp_now_add_peer(&receiverInfo);
   }
+
+  // Sincronización inicial al encender
+  triggerStateSync();
 }
 
 void loop() {
@@ -133,7 +166,7 @@ void loop() {
   float batVoltage = ((adcValue * 3.3) / 4095.0) * 2.0; 
   int batPercent = constrain((batVoltage - 3.2) * 100.0 / (4.2 - 3.2), 0, 100); 
 
-  if (currentMillis - prevSerialMillis >= 2000) {
+  if (currentMillis - prevSerialMillis >= 3000) {
     prevSerialMillis = currentMillis;
     Serial.print("Bateria Control: "); Serial.print(batPercent); Serial.println("%");
   }
@@ -143,34 +176,44 @@ void loop() {
   bool currentCancel = digitalRead(btnCancel);
   bool currentLamp = digitalRead(btnLamp);
   bool currentHazard = digitalRead(btnHazard);
-  bool shouldSend = false;
-  dataToSend = {false, false, false, false, false, (uint8_t)batPercent};
+  bool stateChanged = false;
 
-  // Combo SOS Cancel
+  // Combo SOS Cancel (Cancel + Hazard)
   bool comboActive = (currentCancel == LOW && currentHazard == LOW);
   if (comboActive) {
     if (!comboSosSent) {
-      dataToSend.clickCancel = true;
-      dataToSend.clickHazard = true;
-      shouldSend = true;
       comboSosSent = true; 
       currentState = STATE_OFF; 
-      isHelmetSOS = false; // Apagar la alerta en el control inmediatamente
+      isHelmetSOS = false;
+      pendingCancelSOS = true;
+      stateChanged = true;
       Serial.println("¡COMBO SOS CANCEL ENVIADO!");
     }
   } else {
     comboSosSent = false;
-    if (currentLeft == LOW && prevLeft == HIGH) { dataToSend.clickLeft = true; shouldSend = true; currentState = STATE_LEFT; }
-    if (currentRight == LOW && prevRight == HIGH) { dataToSend.clickRight = true; shouldSend = true; currentState = STATE_RIGHT; }
-    if (currentCancel == LOW && prevCancel == HIGH) { dataToSend.clickCancel = true; shouldSend = true; currentState = STATE_OFF; }
+    if (currentLeft == LOW && prevLeft == HIGH) { 
+      currentState = STATE_LEFT; 
+      stateChanged = true; 
+    }
+    if (currentRight == LOW && prevRight == HIGH) { 
+      currentState = STATE_RIGHT; 
+      stateChanged = true; 
+    }
+    if (currentCancel == LOW && prevCancel == HIGH) { 
+      currentState = STATE_OFF; 
+      stateChanged = true; 
+    }
     if (currentHazard == LOW && prevHazard == HIGH) { 
-      dataToSend.clickHazard = true; shouldSend = true; 
       currentState = (currentState == STATE_HAZARD) ? STATE_OFF : STATE_HAZARD; 
+      stateChanged = true; 
     }
   }
 
-  // Pulsación Larga (Lámpara)
-  if (currentLamp == LOW && prevLamp == HIGH) { lampPressTime = currentMillis; lampLongPressed = false; }
+  // Pulsación Larga (Modo Día/Noche) vs Pulsación Corta (Lámpara)
+  if (currentLamp == LOW && prevLamp == HIGH) { 
+    lampPressTime = currentMillis; 
+    lampLongPressed = false; 
+  }
   if (currentLamp == LOW && !lampLongPressed) {
     if (currentMillis - lampPressTime >= 3000) { 
       isDayMode = !isDayMode; 
@@ -179,9 +222,38 @@ void loop() {
   }
   if (currentLamp == HIGH && prevLamp == LOW) {
     if (!lampLongPressed) { 
-      dataToSend.clickLamp = true; 
-      shouldSend = true; 
       localLampState = !localLampState; 
+      stateChanged = true; 
+    }
+  }
+
+  if (stateChanged) {
+    triggerStateSync(maxRetries);
+  }
+
+  // Heartbeat periódico cada 2.5s (3 reintentos suaves) para mantener sincronía
+  if (!awaitingConfirm && (currentMillis - prevHeartbeatMillis >= 2500)) {
+    prevHeartbeatMillis = currentMillis;
+    triggerStateSync(3);
+  }
+
+  // Motor de transmisión con reintentos hasta recibir confirmación del casco
+  if (awaitingConfirm && (currentMillis - lastRetryMillis >= retryInterval)) {
+    lastRetryMillis = currentMillis;
+
+    dataToSend.magicID = SYSTEM_ID;
+    dataToSend.targetState = (uint8_t)currentState;
+    dataToSend.targetLamp = localLampState;
+    dataToSend.cancelSOS = pendingCancelSOS;
+    dataToSend.cmdId = cmdId;
+    dataToSend.batteryPercent = (uint8_t)batPercent;
+
+    esp_now_send(receiverMac, (uint8_t *) &dataToSend, sizeof(dataToSend));
+    retryCount++;
+
+    if (retryCount >= maxRetries) {
+      awaitingConfirm = false;
+      pendingCancelSOS = false;
     }
   }
 
@@ -189,9 +261,8 @@ void loop() {
   if (currentMillis - previousTime >= blinkInterval) { previousTime = currentMillis; flashState = !flashState; }
   if (currentMillis - prevFastBlink >= 150) { prevFastBlink = currentMillis; fastFlashState = !fastFlashState; }
 
-  // --- APLICACIÓN DE ESTADOS A LOS LEDS ---
+  // Aplicación de estados a los LEDs del control
   if (isHelmetSOS) {
-    // Si hay impacto, el control toma el control total y parpadea en SOS
     if (currentMillis - previousSosTime >= sosPattern[sosIndex]) {
       previousSosTime = currentMillis;
       sosIndex++;
@@ -204,7 +275,6 @@ void loop() {
     digitalWrite(ledHazard, currentSosState);
     digitalWrite(ledCancel, currentSosState);
   } else {
-    // Funcionamiento normal Día/Noche
     bool baseState = isDayMode ? LOW : HIGH;
     digitalWrite(ledLamp, isDayMode ? localLampState : HIGH); 
 
@@ -222,15 +292,6 @@ void loop() {
       digitalWrite(ledLeft, flashState); digitalWrite(ledRight, flashState); digitalWrite(ledHazard, flashState);
     } else { 
       digitalWrite(ledLeft, baseState); digitalWrite(ledRight, baseState); digitalWrite(ledHazard, baseState);     
-    }
-  }
-
-  // Transmisión
-  if (currentMillis - prevSendMillis >= 5000) { shouldSend = true; prevSendMillis = currentMillis; }
-  if (shouldSend) {
-    esp_now_send(receiverMac, (uint8_t *) &dataToSend, sizeof(dataToSend));
-    if ((dataToSend.clickLeft || dataToSend.clickRight || dataToSend.clickCancel || dataToSend.clickLamp || dataToSend.clickHazard) && !lampLongPressed && !comboActive) {
-      delay(200); 
     }
   }
 
